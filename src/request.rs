@@ -207,9 +207,12 @@ impl Request {
                     let mut buf = Vec::with_capacity(name.len() + 1 + encoded_len);
                     buf.extend_from_slice(name.as_bytes());
                     buf.push(b' ');
-                    let mut enc_buf = vec![0u8; encoded_len];
-                    let n = percent::encode(args.as_bytes(), &mut enc_buf);
-                    buf.extend_from_slice(&enc_buf[..n]);
+                    // Encode directly into the tail of `buf`, avoiding a second
+                    // allocation and copy.
+                    let base = buf.len();
+                    buf.resize(base + encoded_len, 0);
+                    let n = percent::encode(args.as_bytes(), &mut buf[base..]);
+                    buf.truncate(base + n);
                     write_line(w, &buf)
                 }
             },

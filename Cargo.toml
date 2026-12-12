@@ -12,3 +12,22 @@ keywords = ["assuan", "gpg", "pinentry", "ipc"]
 
 [dependencies]
 thiserror = "2"
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "line_reader"
+harness = false
+
+[[bench]]
+name = "request"
+harness = false
+
+[[bench]]
+name = "response"
+harness = false
+
+[[bench]]
+name = "session"
+harness = false

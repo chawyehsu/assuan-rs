@@ -28,11 +28,16 @@ pub struct LineReader<R: Read> {
     /// Internal buffer for reading lines.
     buffer: [u8; MAX_LINE_SIZE],
 
-    /// Number of bytes currently in the buffer.
+    /// Index of the first unconsumed byte; bytes before it have been returned.
+    /// Compaction only happens when the buffer is full, so a returned line is
+    /// never memmove'd on the hot path.
+    start: usize,
+
+    /// One past the last valid byte in the buffer.
     bytes_read: usize,
 
-    /// Position of the last newline found in the buffer, if any.
-    newline_found: Option<usize>,
+    /// Index to resume newline scanning (avoids rescanning already-scanned bytes).
+    scan_pos: usize,
 }
 
 impl<R: Read> Read for LineReader<R> {
@@ -47,8 +52,9 @@ impl<R: Read> LineReader<R> {
         Self {
             reader,
             buffer: [0u8; MAX_LINE_SIZE],
+            start: 0,
             bytes_read: 0,
-            newline_found: None,
+            scan_pos: 0,
         }
     }
 
@@ -60,29 +66,37 @@ impl<R: Read> LineReader<R> {
     ///
     /// Returns `ASS_LINE_TOO_LONG` error if a line exceeds [`MAX_LINE_SIZE`].
     pub fn read(&mut self) -> Result<Option<&mut [u8]>, Error> {
-        // If the previous read found a newline, compact the buffer:
-        // move leftover bytes to the front.
-        if let Some(newline_pos) = self.newline_found.take() {
-            let consumed = newline_pos + 1;
-            self.bytes_read -= consumed;
-            self.buffer.copy_within(consumed.., 0);
-        }
-
-        // Check if leftover bytes already contain a full line.
-        if self.bytes_read != 0
-            && let Some(pos) = self.buffer[..self.bytes_read]
+        loop {
+            // Return a complete line if one is buffered. The line spans
+            // `[start, newline)`; `start` then advances past the newline. No
+            // memmove happens here — consumed bytes are skipped via `start`,
+            // and the buffer is only compacted when it fills up.
+            if let Some(rel) = self.buffer[self.scan_pos..self.bytes_read]
                 .iter()
                 .position(|&b| b == b'\n')
-        {
-            self.newline_found = Some(pos);
-            let end = strip_cr(&self.buffer[..pos]);
-            return Ok(Some(&mut self.buffer[..end]));
-        }
+            {
+                let newline = self.scan_pos + rel;
+                let line_start = self.start;
+                self.start = newline + 1;
+                self.scan_pos = newline + 1;
+                let line_end = strip_cr(&self.buffer[line_start..newline]) + line_start;
+                return Ok(Some(&mut self.buffer[line_start..line_end]));
+            }
+            // No newline in the unscanned region; remember where to resume.
+            self.scan_pos = self.bytes_read;
 
-        // Read until we find a newline or fill the buffer.
-        loop {
+            // Buffer full with no terminated line: reclaim consumed bytes if
+            // possible, otherwise the line exceeds MAX_LINE_SIZE.
             if self.bytes_read >= MAX_LINE_SIZE {
-                return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
+                if self.start > 0 {
+                    let consumed = self.start;
+                    self.buffer.copy_within(consumed..self.bytes_read, 0);
+                    self.bytes_read -= consumed;
+                    self.start = 0;
+                    self.scan_pos -= consumed;
+                } else {
+                    return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
+                }
             }
 
             let n = match self.reader.read(&mut self.buffer[self.bytes_read..]) {
@@ -93,28 +107,19 @@ impl<R: Read> LineReader<R> {
 
             if n == 0 {
                 // EOF.
-                if self.bytes_read == 0 {
+                if self.start == self.bytes_read {
                     return Ok(None);
                 }
                 // Partial line at EOF — return it (some implementations do this).
+                let from = self.start;
                 let end = self.bytes_read;
+                self.start = 0;
                 self.bytes_read = 0;
-                return Ok(Some(&mut self.buffer[..end]));
+                self.scan_pos = 0;
+                return Ok(Some(&mut self.buffer[from..end]));
             }
 
             self.bytes_read += n;
-
-            // Check for newline in the newly read bytes.
-            let search_from = self.bytes_read - n;
-            if let Some(pos) = self.buffer[search_from..self.bytes_read]
-                .iter()
-                .position(|&b| b == b'\n')
-            {
-                let abs_pos = search_from + pos;
-                self.newline_found = Some(abs_pos);
-                let end = strip_cr(&self.buffer[..abs_pos]);
-                return Ok(Some(&mut self.buffer[..end]));
-            }
         }
     }
 }

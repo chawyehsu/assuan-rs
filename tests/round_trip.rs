@@ -148,6 +148,14 @@ fn request_roundtrip_data_with_percent() {
 }
 
 #[test]
+fn request_roundtrip_data_with_percent_sequence() {
+    // A literal `%` followed by hex digits must survive a single decode pass.
+    // Double-decoding would corrupt `x%0Ay` into `x\ny`.
+    let req = Request::Data(b"x%0Ay".to_vec());
+    assert_eq!(roundtrip_request(&req), req);
+}
+
+#[test]
 fn request_roundtrip_data_with_non_ascii() {
     // \x80 and \xFF are not valid UTF-8, so Request::parse will reject them.
     // Use control bytes that are valid single-byte UTF-8 instead.

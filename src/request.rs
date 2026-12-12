@@ -161,14 +161,10 @@ impl Request {
                 let (key, value) = parse_option_args(args.as_deref().unwrap_or(""));
                 Ok(Request::Option { key, value })
             }
-            // Data line
-            "D" => {
-                let data = args.unwrap_or_default();
-                // Percent-decode the data payload.
-                let mut data_bytes = data.into_bytes();
-                let decoded = percent::decode_in_place(&mut data_bytes)?;
-                Ok(Request::Data(decoded.as_bytes().to_vec()))
-            }
+            // Data line — args were already percent-decoded once above, so
+            // reuse them directly (decoding again would corrupt payloads that
+            // contain a literal `%`, e.g. `%2541` -> `%41` -> `A`).
+            "D" => Ok(Request::Data(args.unwrap_or_default().into_bytes())),
             // Application command fallback
             _ => Ok(Request::Command {
                 name: cmd.to_string(),
@@ -423,6 +419,15 @@ mod tests {
         let mut line = b"D hello%0Aworld".to_vec();
         let req = Request::parse(&mut line).unwrap();
         assert_eq!(req, Request::Data(b"hello\nworld".to_vec()));
+    }
+
+    #[test]
+    fn parse_data_decodes_only_once() {
+        // `%2541` decodes to `%41` (a literal percent + "41"), NOT to `A`.
+        // A second decode pass would wrongly turn the result into `A`.
+        let mut line = b"D 100%2541".to_vec();
+        let req = Request::parse(&mut line).unwrap();
+        assert_eq!(req, Request::Data(b"100%41".to_vec()));
     }
 
     // -- write_to --

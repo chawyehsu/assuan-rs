@@ -140,8 +140,9 @@ impl Response {
         // D data (percent-encoded)
         if let Some(rest) = line_str.strip_prefix("D ") {
             let mut data_bytes = rest.as_bytes().to_vec();
-            let decoded = percent::decode_in_place(&mut data_bytes)?;
-            return Ok(Response::Data(decoded.as_bytes().to_vec()));
+            let decoded_len = percent::decode_in_place(&mut data_bytes).map(|s| s.len())?;
+            data_bytes.truncate(decoded_len);
+            return Ok(Response::Data(data_bytes));
         }
         if line_str == "D" {
             return Err(Error::new(ErrorCode::ASS_INV_VALUE, "bare D line"));

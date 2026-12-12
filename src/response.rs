@@ -140,8 +140,9 @@ impl Response {
         // D data (percent-encoded)
         if let Some(rest) = line_str.strip_prefix("D ") {
             let mut data_bytes = rest.as_bytes().to_vec();
-            let decoded = percent::decode_in_place(&mut data_bytes)?;
-            return Ok(Response::Data(decoded.as_bytes().to_vec()));
+            let decoded_len = percent::decode_in_place(&mut data_bytes).map(|s| s.len())?;
+            data_bytes.truncate(decoded_len);
+            return Ok(Response::Data(data_bytes));
         }
         if line_str == "D" {
             return Err(Error::new(ErrorCode::ASS_INV_VALUE, "bare D line"));
@@ -228,11 +229,15 @@ fn write_ok<W: Write>(w: &mut W, msg: Option<&str>) -> Result<usize, Error> {
 
 /// Write an ERR line (`ERR code [message]\n`).
 fn write_err<W: Write>(w: &mut W, code: ErrorCode, msg: Option<&str>) -> Result<usize, Error> {
-    let code_str = code.0.to_string();
+    // Format the code into a stack buffer first, then check the total length
+    // before writing anything. (The code is at most 10 digits, so this is
+    // allocation-free.)
+    let mut code_digits = [0u8; 10];
+    let code_len = format_u32(code.0, &mut code_digits);
 
     match msg {
         None => {
-            let total = 4 + code_str.len() + 1;
+            let total = 4 + code_len + 1;
             if total > MAX_LINE_SIZE {
                 return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
             }
@@ -241,13 +246,13 @@ fn write_err<W: Write>(w: &mut W, code: ErrorCode, msg: Option<&str>) -> Result<
             buf[1] = b'R';
             buf[2] = b'R';
             buf[3] = b' ';
-            buf[4..4 + code_str.len()].copy_from_slice(code_str.as_bytes());
-            buf[4 + code_str.len()] = b'\n';
+            buf[4..4 + code_len].copy_from_slice(&code_digits[..code_len]);
+            buf[4 + code_len] = b'\n';
             w.write_all(&buf[..total]).map_err(Error::from)?;
             Ok(total)
         }
         Some(msg) => {
-            let total = 4 + code_str.len() + 1 + msg.len() + 1;
+            let total = 4 + code_len + 1 + msg.len() + 1;
             if total > MAX_LINE_SIZE {
                 return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
             }
@@ -261,8 +266,8 @@ fn write_err<W: Write>(w: &mut W, code: ErrorCode, msg: Option<&str>) -> Result<
             pos += 1;
             buf[pos] = b' ';
             pos += 1;
-            buf[pos..pos + code_str.len()].copy_from_slice(code_str.as_bytes());
-            pos += code_str.len();
+            buf[pos..pos + code_len].copy_from_slice(&code_digits[..code_len]);
+            pos += code_len;
             buf[pos] = b' ';
             pos += 1;
             buf[pos..pos + msg.len()].copy_from_slice(msg.as_bytes());
@@ -348,20 +353,56 @@ fn write_data<W: Write>(w: &mut W, data: &[u8]) -> Result<usize, Error> {
 /// Write an INQUIRE line (`INQUIRE keyword [params]\n`).
 fn write_inquire<W: Write>(w: &mut W, keyword: &str, params: &str) -> Result<usize, Error> {
     if params.is_empty() {
-        let line = format!("INQUIRE {keyword}\n");
-        if line.len() > MAX_LINE_SIZE {
+        let total = 8 + keyword.len() + 1;
+        if total > MAX_LINE_SIZE {
             return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
         }
-        w.write_all(line.as_bytes()).map_err(Error::from)?;
-        Ok(line.len())
+        let mut buf = [0u8; MAX_LINE_SIZE];
+        buf[0..8].copy_from_slice(b"INQUIRE ");
+        buf[8..8 + keyword.len()].copy_from_slice(keyword.as_bytes());
+        buf[8 + keyword.len()] = b'\n';
+        w.write_all(&buf[..total]).map_err(Error::from)?;
+        Ok(total)
     } else {
-        let line = format!("INQUIRE {keyword} {params}\n");
-        if line.len() > MAX_LINE_SIZE {
+        let total = 8 + keyword.len() + 1 + params.len() + 1;
+        if total > MAX_LINE_SIZE {
             return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
         }
-        w.write_all(line.as_bytes()).map_err(Error::from)?;
-        Ok(line.len())
+        let mut buf = [0u8; MAX_LINE_SIZE];
+        buf[0..8].copy_from_slice(b"INQUIRE ");
+        buf[8..8 + keyword.len()].copy_from_slice(keyword.as_bytes());
+        let mut pos = 8 + keyword.len();
+        buf[pos] = b' ';
+        pos += 1;
+        buf[pos..pos + params.len()].copy_from_slice(params.as_bytes());
+        pos += params.len();
+        buf[pos] = b'\n';
+        w.write_all(&buf[..total]).map_err(Error::from)?;
+        Ok(total)
     }
+}
+
+/// Format `n` as decimal ASCII into `dst`, returning the number of bytes written.
+///
+/// # Panics
+///
+/// Panics if `dst` is smaller than 10 bytes (the maximum width of a `u32`).
+fn format_u32(n: u32, dst: &mut [u8]) -> usize {
+    debug_assert!(dst.len() >= 10);
+    let mut buf = [0u8; 10];
+    let mut pos = 10;
+    let mut n = n;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = 10 - pos;
+    dst[..len].copy_from_slice(&buf[pos..]);
+    len
 }
 
 #[cfg(test)]

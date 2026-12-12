@@ -133,16 +133,17 @@ impl Request {
         let cmd = std::str::from_utf8(cmd_part)
             .map_err(|_| Error::new(ErrorCode::ASS_INV_VALUE, "malformed line"))?;
 
-        // Percent-decode args if present (skip the space delimiter).
-        let args = if rest.len() > 1 {
-            Some(percent::decode_in_place(&mut rest[1..])?.to_string())
+        // Percent-decode args in-place (skip the space delimiter). The decoded
+        // bytes stay in `rest` so callers can borrow them without copying.
+        let args_decoded = if rest.len() > 1 {
+            Some(percent::decode_in_place(&mut rest[1..])?)
         } else {
             None
         };
 
         // Comment lines (# ...) are ignored per the Assuan spec.
         if cmd == "#" {
-            let comment = args.unwrap_or_default();
+            let comment = args_decoded.unwrap_or("").to_string();
             return Ok(Request::Comment(comment));
         }
 
@@ -158,21 +159,19 @@ impl Request {
             "QUIT" => Ok(Request::Quit),
             "AUTH" => Ok(Request::Auth),
             "OPTION" => {
-                let (key, value) = parse_option_args(args.as_deref().unwrap_or(""));
+                let (key, value) = parse_option_args(args_decoded.unwrap_or(""));
                 Ok(Request::Option { key, value })
             }
-            // Data line
-            "D" => {
-                let data = args.unwrap_or_default();
-                // Percent-decode the data payload.
-                let mut data_bytes = data.into_bytes();
-                let decoded = percent::decode_in_place(&mut data_bytes)?;
-                Ok(Request::Data(decoded.as_bytes().to_vec()))
-            }
+            // Data line — args were already percent-decoded once above, so
+            // reuse them directly (decoding again would corrupt payloads that
+            // contain a literal `%`, e.g. `%2541` -> `%41` -> `A`).
+            "D" => Ok(Request::Data(
+                args_decoded.unwrap_or("").as_bytes().to_vec(),
+            )),
             // Application command fallback
             _ => Ok(Request::Command {
                 name: cmd.to_string(),
-                args,
+                args: args_decoded.map(|s| s.to_string()),
             }),
         }
     }
@@ -211,9 +210,12 @@ impl Request {
                     let mut buf = Vec::with_capacity(name.len() + 1 + encoded_len);
                     buf.extend_from_slice(name.as_bytes());
                     buf.push(b' ');
-                    let mut enc_buf = vec![0u8; encoded_len];
-                    let n = percent::encode(args.as_bytes(), &mut enc_buf);
-                    buf.extend_from_slice(&enc_buf[..n]);
+                    // Encode directly into the tail of `buf`, avoiding a second
+                    // allocation and copy.
+                    let base = buf.len();
+                    buf.resize(base + encoded_len, 0);
+                    let n = percent::encode(args.as_bytes(), &mut buf[base..]);
+                    buf.truncate(base + n);
                     write_line(w, &buf)
                 }
             },
@@ -268,13 +270,18 @@ fn parse_option_args(args: &str) -> (String, String) {
 }
 
 /// Write a line with `\n` terminator.
+///
+/// Writes the line and terminator in a single `write_all` call so that
+/// unbuffered writers see exactly one syscall per line.
 fn write_line<W: Write>(w: &mut W, line: &[u8]) -> Result<usize, Error> {
     let total = line.len() + 1;
     if total > MAX_LINE_SIZE {
         return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
     }
-    w.write_all(line).map_err(Error::from)?;
-    w.write_all(b"\n").map_err(Error::from)?;
+    let mut buf = [0u8; MAX_LINE_SIZE];
+    buf[..line.len()].copy_from_slice(line);
+    buf[line.len()] = b'\n';
+    w.write_all(&buf[..total]).map_err(Error::from)?;
     Ok(total)
 }
 
@@ -423,6 +430,15 @@ mod tests {
         let mut line = b"D hello%0Aworld".to_vec();
         let req = Request::parse(&mut line).unwrap();
         assert_eq!(req, Request::Data(b"hello\nworld".to_vec()));
+    }
+
+    #[test]
+    fn parse_data_decodes_only_once() {
+        // `%2541` decodes to `%41` (a literal percent + "41"), NOT to `A`.
+        // A second decode pass would wrongly turn the result into `A`.
+        let mut line = b"D 100%2541".to_vec();
+        let req = Request::parse(&mut line).unwrap();
+        assert_eq!(req, Request::Data(b"100%41".to_vec()));
     }
 
     // -- write_to --

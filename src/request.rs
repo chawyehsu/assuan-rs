@@ -133,16 +133,17 @@ impl Request {
         let cmd = std::str::from_utf8(cmd_part)
             .map_err(|_| Error::new(ErrorCode::ASS_INV_VALUE, "malformed line"))?;
 
-        // Percent-decode args if present (skip the space delimiter).
-        let args = if rest.len() > 1 {
-            Some(percent::decode_in_place(&mut rest[1..])?.to_string())
+        // Percent-decode args in-place (skip the space delimiter). The decoded
+        // bytes stay in `rest` so callers can borrow them without copying.
+        let args_decoded = if rest.len() > 1 {
+            Some(percent::decode_in_place(&mut rest[1..])?)
         } else {
             None
         };
 
         // Comment lines (# ...) are ignored per the Assuan spec.
         if cmd == "#" {
-            let comment = args.unwrap_or_default();
+            let comment = args_decoded.unwrap_or("").to_string();
             return Ok(Request::Comment(comment));
         }
 
@@ -158,17 +159,17 @@ impl Request {
             "QUIT" => Ok(Request::Quit),
             "AUTH" => Ok(Request::Auth),
             "OPTION" => {
-                let (key, value) = parse_option_args(args.as_deref().unwrap_or(""));
+                let (key, value) = parse_option_args(args_decoded.unwrap_or(""));
                 Ok(Request::Option { key, value })
             }
             // Data line — args were already percent-decoded once above, so
             // reuse them directly (decoding again would corrupt payloads that
             // contain a literal `%`, e.g. `%2541` -> `%41` -> `A`).
-            "D" => Ok(Request::Data(args.unwrap_or_default().into_bytes())),
+            "D" => Ok(Request::Data(args_decoded.unwrap_or("").as_bytes().to_vec())),
             // Application command fallback
             _ => Ok(Request::Command {
                 name: cmd.to_string(),
-                args,
+                args: args_decoded.map(|s| s.to_string()),
             }),
         }
     }

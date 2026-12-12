@@ -165,7 +165,9 @@ impl Request {
             // Data line — args were already percent-decoded once above, so
             // reuse them directly (decoding again would corrupt payloads that
             // contain a literal `%`, e.g. `%2541` -> `%41` -> `A`).
-            "D" => Ok(Request::Data(args_decoded.unwrap_or("").as_bytes().to_vec())),
+            "D" => Ok(Request::Data(
+                args_decoded.unwrap_or("").as_bytes().to_vec(),
+            )),
             // Application command fallback
             _ => Ok(Request::Command {
                 name: cmd.to_string(),

@@ -267,13 +267,18 @@ fn parse_option_args(args: &str) -> (String, String) {
 }
 
 /// Write a line with `\n` terminator.
+///
+/// Writes the line and terminator in a single `write_all` call so that
+/// unbuffered writers see exactly one syscall per line.
 fn write_line<W: Write>(w: &mut W, line: &[u8]) -> Result<usize, Error> {
     let total = line.len() + 1;
     if total > MAX_LINE_SIZE {
         return Err(Error::new(ErrorCode::ASS_LINE_TOO_LONG, "line too long"));
     }
-    w.write_all(line).map_err(Error::from)?;
-    w.write_all(b"\n").map_err(Error::from)?;
+    let mut buf = [0u8; MAX_LINE_SIZE];
+    buf[..line.len()].copy_from_slice(line);
+    buf[line.len()] = b'\n';
+    w.write_all(&buf[..total]).map_err(Error::from)?;
     Ok(total)
 }
 
